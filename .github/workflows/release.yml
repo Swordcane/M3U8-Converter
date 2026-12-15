@@ -1,0 +1,19 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ./Windows/build.ps1
+      - run: python macOS/build.py
+      - name: Publish both archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" out/M3U8-Windows-x64.zip out/M3U8-macOS.zip --verify-tag --notes-file CHANGELOG.md
