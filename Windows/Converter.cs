@@ -46,7 +46,11 @@ class Converter : Form {
   }finally{File.Delete(temp+".gz");File.Delete(temp);}
  }
  static string Q(string s){return "\""+s+"\"";}
- static string ConvertFile(string input,string output,bool encode,Func<bool> stopped,Action<double,double,string> report){
+ static bool HasBom(string path){
+  using(var f=File.OpenRead(path))return f.ReadByte()==239 && f.ReadByte()==187 && f.ReadByte()==191;
+ }
+ static string ConvertFile(string input,string output,bool encode,Func<bool> stopped,Action<double,double,string> report,bool repair=false){
+  string original=input;
   input=input.Trim().Trim('"');
   Uri uri;
   bool web=Uri.TryCreate(input,UriKind.Absolute,out uri)&&(uri.Scheme=="https"||uri.Scheme=="http");
@@ -60,16 +64,44 @@ class Converter : Form {
   if(!output.EndsWith(".mp4",StringComparison.OrdinalIgnoreCase)||!Directory.Exists(Path.GetDirectoryName(output)))throw new Exception("請選擇有效的 MP4 儲存位置。");
   if(File.Exists(output))throw new Exception("同名檔案已存在，請更換檔名。");
   string tmp=Path.Combine(Path.GetDirectoryName(output),Guid.NewGuid().ToString("N")+".part.mp4");
-  string args="-hide_banner -nostdin -n -xerror -nostats -progress pipe:1 -protocol_whitelist "+(web?"http,https,tcp,tls,crypto":"file,http,https,tcp,tls,crypto")+" -rw_timeout 20000000 -f hls -i "+Q(input)+" -map 0:v:0? -map 0:a:0? -map_metadata -1 "+(encode?"-c:v libx264 -vf scale=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -preset veryfast -crf 20 -c:a aac -b:a 160k":"-c copy")+" -movflags +faststart "+Q(tmp);
+  string normalized=null;
   try{
+   if(!web){
+    using(var reader=new StreamReader(input,Encoding.UTF8,true)){
+     string header=reader.ReadLine();
+     if(header==null || header.Trim()!="#EXTM3U")
+      throw new Exception("清單開頭缺少 #EXTM3U，請確認檔案完整，且不是網頁或錯誤訊息。");
+     if(reader.CurrentEncoding.CodePage!=65001 || header!="#EXTM3U" || HasBom(input)){
+      normalized=Path.Combine(Path.GetDirectoryName(input),Guid.NewGuid().ToString("N")+".m3u8");
+      using(var writer=new StreamWriter(normalized,false,new UTF8Encoding(false))){
+       writer.WriteLine("#EXTM3U");
+       string line;
+       while((line=reader.ReadLine())!=null)writer.WriteLine(line);
+      }
+      input=normalized;
+     }
+    }
+   }
+  string audio="-af aresample=async=1:min_hard_comp=0.01 -c:a aac -b:a 160k";
+  string args="-hide_banner -nostdin -n -xerror -nostats -progress pipe:1 -protocol_whitelist "+(web?"http,https,tcp,tls,crypto":"file,http,https,tcp,tls,crypto")+" -rw_timeout 20000000 -f hls -i "+Q(input)+" -map 0:v:0? -map 0:a:0? -map_metadata -1 "+(encode?"-c:v libx264 -vf scale=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -preset veryfast -crf 20 "+audio:repair?"-c:v copy "+audio:"-c copy")+" -movflags +faststart "+Q(tmp);
    using(var p=new Process()){
-    p.StartInfo=new ProcessStartInfo(engine,args){UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
-    double duration=0,time=0; string why=null;
+    p.StartInfo=new ProcessStartInfo(engine,args){UseShellExecute=false,CreateNoWindow=true,StandardErrorEncoding=Encoding.UTF8,RedirectStandardError=true,RedirectStandardOutput=true};
+    double duration=0,time=0; bool audioDts=false; string why=null,detail=null; var errors=new StringBuilder();
     p.ErrorDataReceived+=(s,e)=>{
      string line=e.Data??"";
+     if(line.Length>0){
+      errors.AppendLine(Regex.Replace(line,@"(?i)(?:https?|crypto|file)://\S+","[網址已隱藏]"));
+      if(errors.Length>4000)errors.Remove(0,errors.Length-4000);
+     }
+     if(line.Contains("Non-monotonic DTS in output stream 0:1"))audioDts=true;
+     if(line.Contains("Invalid data found"))detail="無法解析清單或媒體資料，請確認清單格式及第一個分段。";
+     if(line.Contains("Permission denied"))why="存取遭拒，請確認來源可讀取、輸出資料夾可寫入。";
+     if(line.Contains("No such file"))why="找不到清單引用的檔案，搬移後請確認分段路徑。";
+     if(line.Contains("allowed_extensions")||line.Contains("common multimedia extension"))why="清單引用的副檔名不受支援。";
+     if(line.Contains("Unable to open key")||line.Contains("Unable to read key"))why="無法讀取清單指定的解密金鑰。";
      var m=Regex.Match(line,@"Duration: (\d+):(\d+):(\d+)");
      if(m.Success)duration=int.Parse(m.Groups[1].Value)*3600+int.Parse(m.Groups[2].Value)*60+int.Parse(m.Groups[3].Value);
-     if(Regex.IsMatch(line,@"Failed to open segment|failed to reload playlist|skipping .*segment|Error when loading first segment",RegexOptions.IgnoreCase))why="部分影片分段讀取失敗，請確認分段齊全、連結仍有效。";
+     if(why==null && Regex.IsMatch(line,@"Failed to open segment|failed to reload playlist|skipping .*segment|Error when loading first segment",RegexOptions.IgnoreCase))why="部分影片分段讀取失敗，請確認分段齊全、連結仍有效。";
      if(line.Contains("401")&&line.Contains("HTTP")||line.Contains("403 Forbidden"))why="伺服器拒絕存取，請確認權限或更新網址。";
      if(line.Contains("No space left"))why="磁碟空間不足。";
     };
@@ -82,18 +114,26 @@ class Converter : Form {
     while(!p.WaitForExit(150))if(stopped()){try{p.Kill();}catch(InvalidOperationException){}break;}
     p.WaitForExit();
     if(stopped())throw new OperationCanceledException();
-    if(why!=null)throw new Exception(why);
-    if(p.ExitCode!=0||!File.Exists(tmp)||new FileInfo(tmp).Length<256)throw new Exception("轉換失敗，請檢查來源、分段與儲存權限。"+(encode?"":"也可勾選相容模式再試。"));
+    if(audioDts && p.ExitCode!=0 && why==null && !web && !encode && !repair){
+     File.Delete(tmp);
+     report(0,0,"正在修復音訊時間戳");
+     return ConvertFile(original,output,false,stopped,report,true);
+    }
+    if(why!=null||p.ExitCode!=0||!File.Exists(tmp)||new FileInfo(tmp).Length<256){
+     var ex=new Exception(why??detail??"轉換失敗，請查看錯誤詳情。");
+     ex.Data["log"]="FFmpeg "+p.ExitCode+Environment.NewLine+errors.ToString();
+     throw ex;
+    }
     File.Move(tmp,output);return output;
    }
-  }finally{if(File.Exists(tmp))File.Delete(tmp);}
+  }finally{if(normalized!=null)File.Delete(normalized);if(File.Exists(tmp))File.Delete(tmp);}
  }
  void Add(Control c,string t,int x,int y,int w,int h){
   c.Text=t;c.SetBounds(x,y,w,h);Controls.Add(c);
   var b=c as Button;if(b!=null){b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;b.BackColor=Color.FromArgb(222,234,242);b.Cursor=Cursors.Hand;}
  }
  Converter(){
-  Text="M3U8 Converter 1.0.0";Font=new Font("Microsoft JhengHei UI",11);ForeColor=Color.FromArgb(24,47,70);
+  Text="M3U8 Converter 1.0.2";Font=new Font("Microsoft JhengHei UI",11);ForeColor=Color.FromArgb(24,47,70);
   BackColor=Color.FromArgb(246,249,252);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
   ClientSize=new Size(660,450);
   Add(new Label{Font=new Font("Segoe UI",21,FontStyle.Bold)},"M3U8   →   MP4",26,17,360,45);
@@ -106,34 +146,52 @@ class Converter : Form {
   Add(save,"另存為…",522,182,106,35);
   Add(compat,"相容模式　重新編碼為 H.264 / AAC，耗時較長",32,230,590,32);
   Add(bar,"",32,282,596,10);Add(status,"預設直接封裝，保留原始畫質。",30,305,598,55);
-  Add(folder,"開啟資料夾",32,375,145,46);folder.Enabled=false;
+  Add(folder,"開啟資料夾",32,375,145,46);
   Add(start,"開始轉換",448,375,180,46);start.BackColor=Color.Teal;start.ForeColor=Color.White;
   AllowDrop=true;DragEnter+=(s,e)=>{if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
   DragDrop+=(s,e)=>{if(!busy)LoadFile(((string[])e.Data.GetData(DataFormats.FileDrop))[0]);};
   pick.Click+=delegate{using(var d=new OpenFileDialog{Filter="播放清單|*.m3u8"})if(d.ShowDialog()==DialogResult.OK)LoadFile(d.FileName);};
   save.Click+=delegate{using(var d=new SaveFileDialog{Filter="MP4 影片|*.mp4",FileName="影片.mp4",OverwritePrompt=false})if(d.ShowDialog()==DialogResult.OK)dst.Text=d.FileName;};
-  folder.Click+=delegate{Process.Start("explorer.exe","/select,"+Q(last));};
+  folder.Click+=delegate{
+   try{
+    Process.Start(new ProcessStartInfo(OutputDirectory(dst.Text)){UseShellExecute=true,Verb="open"});
+   }catch(Exception ex){MessageBox.Show(this,ex.Message,"無法開啟儲存資料夾");}
+  };
   start.Click+=Run;
   FormClosing+=(s,e)=>{if(busy){e.Cancel=true;cancel=true;status.Text="正在取消，請稍後再關閉。";}};
   AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
+ }
+ static string OutputDirectory(string value){
+  string path=Path.GetFullPath(value.Trim().Trim('"'));
+  string dir=Directory.Exists(path)?path:Path.GetDirectoryName(path);
+  if(!Directory.Exists(dir))throw new DirectoryNotFoundException("儲存資料夾不存在，請使用「另存為」重新選擇。");
+  return dir;
  }
  void LoadFile(string f){src.Text=f;dst.Text=Path.ChangeExtension(f,".mp4");}
  async void Run(object sender,EventArgs e){
   if(busy){cancel=true;start.Enabled=false;status.Text="正在取消…";return;}
   busy=true;cancel=false;
-  src.Enabled=dst.Enabled=compat.Enabled=pick.Enabled=save.Enabled=folder.Enabled=false;
+  src.Enabled=dst.Enabled=compat.Enabled=pick.Enabled=save.Enabled=false;
   start.Text="取消轉換";status.Text=File.Exists(engine)?"正在讀取播放清單…":"首次使用，正在下載並驗證 FFmpeg…";bar.Value=0;bar.Style=ProgressBarStyle.Marquee;
-  string a=src.Text,b=dst.Text.Trim();bool mode=compat.Checked;
+  string a=src.Text,b=dst.Text.Trim().Trim('"');bool mode=compat.Checked;
   try{
    last=await Task.Run(()=>ConvertFile(a,b,mode,()=>cancel,(t,d,v)=>BeginInvoke(new Action(()=>{
     if(cancel||!busy)return;
     if(d>0){bar.Style=ProgressBarStyle.Continuous;bar.Value=(int)Math.Min(99,100*t/d);}
     status.Text=string.Format("已處理 {0}　速度 {1}　{2}",TimeSpan.FromSeconds((int)t),v,d>0?bar.Value+"%":"");
    }))));
-   bar.Value=100;folder.Enabled=true;status.Text="轉換完成　"+Path.GetFileName(last);
+   bar.Value=100;status.Text="轉換完成　"+Path.GetFileName(last);
    dst.Text=Path.Combine(Path.GetDirectoryName(last),"影片_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+".mp4");
   }catch(OperationCanceledException){status.Text="已取消轉換。";bar.Value=0;}
-  catch(Exception ex){status.Text=ex.Message;bar.Value=0;}
+  catch(Exception ex){
+   status.Text=ex.Message;bar.Value=0;
+   if(ex.Data["log"]!=null){
+    using(var dialog=new Form{Text="錯誤詳情（分享前請遮住私人路徑及授權資訊）",Width=740,Height=430,StartPosition=FormStartPosition.CenterParent}){
+     dialog.Controls.Add(new TextBox{Multiline=true,ReadOnly=true,Dock=DockStyle.Fill,ScrollBars=ScrollBars.Vertical,Text=ex.Message+Environment.NewLine+ex.Data["log"]});
+     dialog.ShowDialog(this);
+    }
+   }
+  }
   finally{bar.Style=ProgressBarStyle.Continuous;busy=false;start.Text="開始轉換";start.Enabled=src.Enabled=dst.Enabled=compat.Enabled=pick.Enabled=save.Enabled=true;}
  }
  [STAThread]static int Main(string[] args){
